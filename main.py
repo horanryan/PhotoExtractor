@@ -1,4 +1,4 @@
-"""Watch the OCC QC archive for new Zero Defect PDFs and extract their images."""
+"""Watch the OCC QC archive and export images from Zero Defect photo pages."""
 
 import argparse
 from contextlib import closing, contextmanager
@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from stat import FILE_ATTRIBUTE_OFFLINE
+import subprocess
 import sys
 import tempfile
 import time
@@ -25,6 +27,8 @@ STATE_FILE = (
     / "state.sqlite3"
 )
 ZERO_DEFECT = re.compile(r"\bZERO\s+DEFECTS?\b", re.IGNORECASE)
+PHOTO_DOCUMENTATION = re.compile(r"^\s*PHOTO\s+DOCUMENTATION\s*$", re.IGNORECASE)
+FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS = 0x00400000
 
 
 def save_image(target, image):
@@ -59,6 +63,27 @@ def signature(path):
     return stat.st_size, stat.st_mtime_ns
 
 
+def is_online_only(path):
+    attributes = path.stat().st_file_attributes
+    return bool(attributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS))
+
+
+def release_to_cloud(path):
+    """Ask OneDrive to make the synced file online-only."""
+    attrib = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32" / "attrib.exe"
+    result = subprocess.run(
+        [str(attrib), "+U", "-P", str(path)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=30,
+        creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise OSError(f"attrib failed ({result.returncode}): {detail}")
+
+
 def extract_photos(pdf_file, photos_folder, expected_signature):
     images = []
     with pymupdf.open(pdf_file) as pdf:
@@ -72,16 +97,20 @@ def extract_photos(pdf_file, photos_folder, expected_signature):
             return None
 
         for page in pdf:
+            # The form pages contain the logo and signature. Inspection images
+            # are on pages headed Photo Documentation.
+            text = first_page if page.number == 0 else page.get_text()
+            if not any(PHOTO_DOCUMENTATION.fullmatch(line) for line in text.splitlines()):
+                continue
+
             blocks = page.get_text(
                 "dict",
                 flags=pymupdf.TEXT_PRESERVE_IMAGES,
                 clip=pymupdf.INFINITE_RECT(),
             )["blocks"]
-            image_number = 0
             for block in blocks:
                 if block["type"] != 1:
                     continue
-                image_number += 1
                 image, extension = block["image"], block["ext"]
 
                 if block.get("mask"):
@@ -97,19 +126,20 @@ def extract_photos(pdf_file, photos_folder, expected_signature):
                 if extension == "jpeg":
                     extension = "jpg"
 
-                filename = (
-                    f"{pdf_file.stem}_p{page.number + 1:02d}"
-                    f"_{image_number:02d}.{extension}"
-                )
-                images.append((photos_folder / filename, image))
+                images.append((image, extension))
 
     if expected_signature != signature(pdf_file):
         raise OSError("PDF changed while being read")
 
-    for target, image in images:
+    number_width = max(2, len(str(len(images))))
+    published = []
+    for number, (image, extension) in enumerate(images, start=1):
+        filename = f"{pdf_file.stem}_{number:0{number_width}d}.{extension}"
+        target = photos_folder / filename
         save_image(target, image)
+        published.append(target)
 
-    return len(images)
+    return published
 
 
 @contextmanager
@@ -137,6 +167,14 @@ def initialize_state(db, source):
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS settings (source TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS handled (name TEXT PRIMARY KEY)")
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS cloud_releases "
+            "(filename TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, "
+            "folder TEXT)"
+        )
+        columns = {row[1] for row in db.execute("PRAGMA table_info(cloud_releases)")}
+        if "folder" not in columns:
+            db.execute("ALTER TABLE cloud_releases ADD COLUMN folder TEXT")
         configured = db.execute("SELECT source FROM settings").fetchone()
         if configured:
             if configured[0] != source_key:
@@ -150,7 +188,31 @@ def initialize_state(db, source):
     logging.info("First run: recorded %s existing PDFs. Watching for new filenames.", len(existing))
 
 
-def scan(db, source, photos_folder, observed):
+def retry_cloud_releases(db, source):
+    queued = db.execute("SELECT filename, size, mtime_ns, folder FROM cloud_releases").fetchall()
+    for filename, size, mtime_ns, folder in queued:
+        path = (Path(folder) if folder is not None else source) / filename
+        try:
+            if signature(path) == (size, mtime_ns):
+                if not is_online_only(path):
+                    release_to_cloud(path)
+                    if not is_online_only(path):
+                        logging.info("Waiting for OneDrive to free the local copy: %s", path)
+                        continue
+                logging.info("Verified online-only storage: %s", path)
+            else:
+                logging.warning("Dropped cloud release for a changed file: %s", path)
+        except FileNotFoundError:
+            logging.info("Dropped cloud release for a missing file: %s", path)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            logging.warning("Cloud release pending for %s (%s)", path, error)
+            continue
+
+        with db:
+            db.execute("DELETE FROM cloud_releases WHERE filename = ?", (filename,))
+
+
+def scan(db, source, photos_folder, observed, release_cloud=False):
     handled = {row[0] for row in db.execute("SELECT name FROM handled")}
     pending = {}
 
@@ -163,19 +225,32 @@ def scan(db, source, photos_folder, observed):
                 pending[name] = current
                 continue
 
-            count = extract_photos(path, photos_folder, current)
+            photos = extract_photos(path, photos_folder, current)
             if current != signature(path):
                 raise OSError("PDF changed while being read")
 
             with db:
                 db.execute("INSERT INTO handled VALUES (?)", (name,))
+                if release_cloud:
+                    releases = [(path.name, *current, None)]
+                    releases.extend(
+                        (photo.name, *signature(photo), str(photos_folder))
+                        for photo in (photos or ())
+                    )
+                    db.executemany(
+                        "INSERT INTO cloud_releases (filename, size, mtime_ns, folder) VALUES (?, ?, ?, ?)",
+                        releases,
+                    )
 
-            if count is None:
+            if photos is None:
                 logging.info("Skipped a PDF without a Zero Defect heading: %s", path.name)
             else:
-                logging.info("Exported %s embedded images: %s", count, path.name)
+                logging.info("Exported %s inspection photos: %s", len(photos), path.name)
         except Exception as error:
             logging.warning("Will retry %s (%s)", path.name, error)
+
+    if release_cloud:
+        retry_cloud_releases(db, source)
 
     return pending
 
@@ -186,6 +261,11 @@ def main():
     parser.add_argument("--photos", type=Path, default=PHOTOS_FOLDER)
     parser.add_argument("--state", type=Path, default=STATE_FILE)
     parser.add_argument("--interval", type=int, default=30, help="Seconds between scans")
+    parser.add_argument(
+        "--release-to-cloud",
+        action="store_true",
+        help="Request online-only storage for processed QC PDFs and exported photos",
+    )
     args = parser.parse_args()
 
     if args.interval < 1:
@@ -222,7 +302,7 @@ def main():
                     if not initialized:
                         initialize_state(db, source)
                         initialized = True
-                    observed = scan(db, source, photos, observed)
+                    observed = scan(db, source, photos, observed, args.release_to_cloud)
                 except OSError as error:
                     logging.warning("Folder check failed, will retry (%s)", error)
                     observed = {}
